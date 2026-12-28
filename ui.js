@@ -191,6 +191,7 @@ const inspect = { id: 'inspect', title: 'Inspect', render(el) {
     h += btn('del', 'delete', 'danger', kind + '|' + key);
   }
   if (kind !== 'cp' && kind !== 'Node' && kind !== 'Deployment') h += '<pre class="yaml">' + esc(yaml(kind === 'pod' ? 'Pod' : kind, o)) + '</pre>';
+  if (kind !== 'cp') h += '<p>' + btn('record', 'view its etcd record', '', K.etcdKey(o.kind || (kind === 'pod' ? 'Pod' : kind), o)) + '</p>';
   el.innerHTML = '<div class="card">' + h + '</div>';
 } };
 const CPHELP = {
@@ -233,6 +234,7 @@ function createFromForm() {
 let auto = 0;
 const firstNs = () => S.ns[form.ns] ? form.ns : Object.keys(S.ns)[0];
 const ACT = {
+  record: key => UI.showRecord(key),
   create: createFromForm,
   force: id => result(K.forceDelete(id)),
   unfin: id => result(K.unfinalize('Pod', id)),
@@ -258,10 +260,9 @@ const ACT = {
 
 /* ---------- mini kubectl ---------- */
 let capture = null;
-function out(text, cls) { if (capture && cls !== 'muted') capture.push(text); const d = document.createElement('div'); d.textContent = text; if (cls) d.className = cls; $('term').appendChild(d); $('term').scrollTop = 1e9; }
+function out(text, cls) { if (capture) capture.push(text); else UI.print(text, cls); }
 const TYPES = { __proto__: null, po: 'pods', pod: 'pods', pods: 'pods', deploy: 'deployments', deployment: 'deployments', deployments: 'deployments', svc: 'services', service: 'services', services: 'services', no: 'nodes', node: 'nodes', nodes: 'nodes', ns: 'namespaces', namespace: 'namespaces', namespaces: 'namespaces', ing: 'ingresses', ingress: 'ingresses', ingresses: 'ingresses', pvc: 'persistentvolumeclaims', pvcs: 'persistentvolumeclaims', persistentvolumeclaim: 'persistentvolumeclaims', cm: 'configmaps', configmap: 'configmaps', configmaps: 'configmaps', netpol: 'networkpolicies', networkpolicy: 'networkpolicies', networkpolicies: 'networkpolicies', secrets: 'secrets' };
 function kubectl(line) {
-  out('$ ' + line, 'muted');
   const a = line.trim().split(/\s+/).flatMap((w, i) => i && /^[a-z]+\/[^/]+$/.test(w) && TYPES[w.split('/')[0]] && !/can-i/.test(line) ? w.split('/') : w); if (a[0] === 'kubectl' || a[0] === 'k') a.shift();
   let ns = 'default', all = false;
   for (let i = 0; i < a.length; i++) { if (a[i] === '-n' || a[i] === '--namespace') { ns = a[i + 1] || ns; a.splice(i--, 2); } else if (a[i] === '-A' || a[i] === '--all-namespaces') { all = true; a.splice(i--, 1); } }
@@ -271,6 +272,13 @@ function kubectl(line) {
   const can = (v, r, n) => { if (!S.cp.apiserver) { out('The connection to the server was refused', 'bad'); return false; } if (K.authorize && !K.authorize(S.actingAs, v, r, n).allowed) { out('Error from server (Forbidden): ' + S.actingAs + ' cannot ' + v + ' ' + r + (n ? ' in namespace ' + n : ' at the cluster scope'), 'bad'); return false; } return true; };
   const findPod = n => Object.values(S.pods).find(p => p.name === n && p.ns === ns);
   if (verb === 'help' || !verb) return out('get pods|deploy|svc|ing|nodes|ns|netpol|pvc|cm [-n NS | -A]\ndelete pod NAME --force --grace-period=0 -n NS\npatch pod|pvc|cm|ns NAME -p {"metadata":{"finalizers":null}} -n NS\nget TYPE NAME, describe TYPE NAME, delete TYPE NAME  (types: pod deploy svc ing netpol node ns)\nscale deploy NAME --replicas=N -n NS\ncordon|uncordon|drain NODE\nauth can-i VERB RESOURCE -n NS');
+  /* what a sick etcd does to reads */
+  if (['get', 'describe'].includes(verb) && type && S.cp.apiserver) {
+    if (S.etcd.dbCorrupt) return out('Error from server: etcdserver: mvcc: database is corrupt', 'bad');
+    const word = type === 'nodes' ? 'minions' : type === 'services' ? 'services/specs' : type === 'ingresses' ? 'ingress' : type;
+    const rotten = Object.keys(S.etcd.corrupt).find(k => k.startsWith('/registry/' + word + '/') && (all || k.includes('/' + ns + '/') || type === 'nodes' || type === 'namespaces'));
+    if (rotten) return out('Error from server: unable to decode "' + rotten + '" from storage (see the etcd tab)', 'bad');
+  }
   if (verb === 'get' && type) {
     const cluster = type === 'nodes' || type === 'namespaces';
     if (!can('list', type, cluster || all ? null : ns)) return;
@@ -303,10 +311,12 @@ function kubectl(line) {
 }
 
 const events = name => { const list = S.events.filter(e => e.msg.includes(name)).slice(0, 8).reverse(); return list.length ? '\nEvents:\n' + list.map(e => '  ' + Math.floor(e.t) + 's  ' + e.msg).join('\n') : ''; };
+UI.exec = kubectl;
+UI.openTab = id => { tab = id; drawPanel(true); };
 UI.run = line => { capture = []; kubectl('kubectl ' + line); const text = capture.join('\n'); capture = null; return text; };
 
 /* ---------- wiring ---------- */
-const ORDER = ['net', 'netpol', 'rbac', 'guard', 'missions'];
+const ORDER = ['net', 'netpol', 'rbac', 'guard', 'etcd', 'missions'];
 const panels = () => [build, inspect].concat([...P].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id)), [breakP]);
 let drawn = '';
 function drawPanel(force) {
@@ -324,7 +334,7 @@ K.onChange(() => { if (!queued) { queued = true; queueMicrotask(() => { queued =
 function run() { clearInterval(timer); if (!paused) timer = setInterval(() => { K.tick(); $('clock').textContent = 't=' + Math.floor(K.state.t) + 's'; }, +$('speed').value); }
 
 ['edge', 'control', 'nodes', 'svcs'].forEach(id => {
-  const pick = e => { const t = e.target.closest('[data-pick]'); if (t && t.dataset.pick) { sel = t.dataset.pick; tab = 'inspect'; drawCluster(); drawPanel(true); if (narrow()) $('tabs').scrollIntoView({ behavior: reduce ? 'auto' : 'smooth' }); } };
+  const pick = e => { const t = e.target.closest('[data-pick]'); if (t && t.dataset.pick) { sel = t.dataset.pick; tab = sel === 'cp|etcd' ? 'etcd' : 'inspect'; drawCluster(); drawPanel(true); if (narrow()) $('tabs').scrollIntoView({ behavior: reduce ? 'auto' : 'smooth' }); } };
   $(id).addEventListener('click', pick);
   $(id).addEventListener('keydown', e => { if (e.key === 'Enter') pick(e); });
 });
@@ -337,7 +347,6 @@ $('speed').onchange = run;
 $('chaos').onclick = () => K.fail.chaos();
 $('heal').onclick = () => K.fail.healAll();
 $('reset').onclick = () => { sel = null; seen.clear(); $('term').textContent = ''; document.querySelectorAll('#fx line').forEach(l => l.remove()); K.reset(); S = K.state; drawPanel(true); };
-$('cmd').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.value.trim()) { kubectl(e.target.value); e.target.value = ''; } });
 K.reset(); S = K.state; UI.refresh(); run();
 })();
 /* packet trails are in viewport coordinates, so drop them when the page moves */

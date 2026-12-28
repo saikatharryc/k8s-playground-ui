@@ -14,7 +14,7 @@ const blank = () => ({
   t: 0, cni: 'calico', actingAs: 'admin', events: [],
   cp: { apiserver: true, etcd: true, scheduler: true, controller: true, coredns: true },
   users: { admin: { groups: ['system:masters'] }, alice: { groups: ['developers'] }, bob: { groups: ['viewers'] } },
-  ns: {}, nodes: {}, deployments: {}, pods: {}, services: {}, ingresses: {}, netpols: {}, sas: {}, roles: {}, bindings: {}, pvcs: {}, configmaps: {}, gone: [], act: {}
+  ns: {}, nodes: {}, deployments: {}, pods: {}, services: {}, ingresses: {}, netpols: {}, sas: {}, roles: {}, bindings: {}, pvcs: {}, configmaps: {}, gone: [], act: {}, etcd: { members: [true, true, true], corrupt: {}, dbCorrupt: false, nospace: false }
 });
 
 const COLL = { Namespace: 'ns', Node: 'nodes', Deployment: 'deployments', Pod: 'pods', Service: 'services', Ingress: 'ingresses', NetworkPolicy: 'netpols', ServiceAccount: 'sas', Role: 'roles', ClusterRole: 'roles', RoleBinding: 'bindings', ClusterRoleBinding: 'bindings', PersistentVolumeClaim: 'pvcs', ConfigMap: 'configmaps' };
@@ -57,6 +57,9 @@ function validate(verb, kind, o) {
   return null;
 }
 
+const PREFIX = { Node: 'minions', Service: 'services/specs', NetworkPolicy: 'networkpolicies', Ingress: 'ingress' };
+K.etcdKey = (kind, o) => '/registry/' + (PREFIX[kind] || RES[kind]) + '/' + (o.ns && !CLUSTER_SCOPED.includes(kind) ? o.ns + '/' : '') + o.name;
+
 /* API request path: authn -> authz (RBAC) -> admission -> etcd. K.authorize comes from sec.js */
 K.request = function (verb, kind, o) {
   const stages = [], fail = (stage, error) => { stages.push({ stage, ok: false, detail: error }); K.log(error, 'err'); K.lastRequest = { verb, kind, name: o.name, stages, ok: false }; K.changed(); return { ok: false, error, stages }; };
@@ -72,6 +75,9 @@ K.request = function (verb, kind, o) {
   const invalid = validate(verb, kind, o); if (invalid) return fail('Admission', invalid);
   stages.push({ stage: 'Admission', ok: true, detail: 'passed' });
   if (!S.cp.etcd) return fail('etcd', 'etcdserver: request timed out (etcd is down, cluster is read-only)');
+  if (S.etcd.dbCorrupt) return fail('etcd', 'etcdserver: mvcc: database is corrupt');
+  if (S.etcd.nospace && verb !== 'delete') return fail('etcd', 'etcdserver: mvcc: database space exceeded');
+  if (S.etcd.corrupt[K.etcdKey(kind, o)] && verb !== 'create') return fail('etcd', 'unable to decode "' + K.etcdKey(kind, o) + '" from storage');
   stages.push({ stage: 'etcd', ok: true, detail: 'persisted' });
   K.lastRequest = { verb, kind, name: o.name, stages, ok: true };
   return { ok: true, stages };
@@ -175,6 +181,7 @@ K.fail = {
     else K.fail.cp(pick(['scheduler', 'controller', 'coredns', 'etcd']));
   },
   healAll() {
+    S.etcd = { members: [true, true, true], corrupt: {}, dbCorrupt: false, nospace: false };
     Object.keys(S.cp).forEach(k => S.cp[k] = true);
     Object.values(S.nodes).forEach(n => Object.assign(n, { down: false, cordoned: false, draining: false, kubeProxy: true, netOK: true }));
     Object.values(S.deployments).forEach(d => { d.behaviour = 'healthy'; d.load = 0; });
@@ -186,7 +193,7 @@ K.fail = {
 /* one tick = 0.5 simulated seconds */
 K.tick = function () {
   S.t += 0.5;
-  const before = snapshot(), cp = S.cp, store = cp.apiserver && cp.etcd;
+  const before = snapshot(), cp = S.cp, store = cp.apiserver && cp.etcd && !S.etcd.nospace && !S.etcd.dbCorrupt;
   Object.values(S.nodes).forEach(n => {
     if (n.down && S.t - n.downAt >= 5 && n.status === 'Ready' && store && cp.controller) { n.status = 'NotReady'; K.log('Node ' + n.name + ' NotReady (missed heartbeats)', 'warn'); }
     if (!n.down && n.status === 'NotReady' && store) { n.status = 'Ready'; K.log('Node ' + n.name + ' Ready', 'ok'); }
@@ -235,6 +242,7 @@ K.tick = function () {
   });
   if (store && cp.controller) {
     Object.entries(S.deployments).forEach(([k, d]) => {
+      if (S.etcd.corrupt[K.etcdKey('Deployment', d)]) return;
       if (d.hpa) {
         const n = K.podsOf(k).filter(p => p.ready).length || 1, util = Math.round(d.load / n), want = Math.max(d.hpa.min, Math.min(d.hpa.max, Math.ceil(n * util / 60) || d.hpa.min));
         d.util = util;
@@ -309,7 +317,7 @@ if (typeof module !== 'undefined') module.exports = K;
 (function (K) {
   K.load = function (data) {
     if (!data || !data.cp || !['ns', 'nodes', 'deployments', 'pods', 'services', 'netpols', 'roles', 'bindings', 'users', 'events'].every(k => data[k])) return false;
-    ['pvcs', 'configmaps', 'act'].forEach(k => data[k] = data[k] || {}); data.gone = data.gone || [];
+    ['pvcs', 'configmaps', 'act'].forEach(k => data[k] = data[k] || {}); data.gone = data.gone || []; data.etcd = data.etcd || { members: [true, true, true], corrupt: {}, dbCorrupt: false, nospace: false };
     K.state = data; K.lastRequest = null; K.resume(data);
     K.changed(); return true;
   };

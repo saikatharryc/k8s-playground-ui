@@ -96,9 +96,22 @@ function outline() {
   const s = cur && cur.steps[pos];
   marks.textContent = $('storycard').open && s && s.anchor ? '[data-anchor="' + CSS.escape(s.anchor) + '"]{outline:3px solid var(' + (s.bad ? '--bad' : '--accent') + ')!important;outline-offset:2px}' : '';
 }
+/* what just happened, tagged with the component that reported it */
+const WHO = [[/^Scheduled|FailedScheduling/, 'Scheduler'], [/etcd/i, 'etcd'], [/HPA|FailedCreate|Evicting|NotReady|Bound|Provisioning|rolling update/, 'Controller manager'], [/Forbidden|PodSecurity|quota|refused/, 'API server'], [/pull|CrashLoop|OOMKilled|Mount|Multi-Attach|Ready$/, 'kubelet'], [/Terminating|finalizer|is gone|marked for deletion|created|configured|deleted/, 'API server']];
+const who = m => (WHO.find(w => w[0].test(m)) || [0, 'Cluster'])[1];
+const feed = () => '<div class="feed"><b>Just happened</b>' + K.state.events.slice(0, 6).map(e => '<div class="' + (e.type === 'err' ? 'bad' : e.type === 'warn' ? 'warn' : '') + '"><span class="pill">' + who(e.msg) + '</span>' + esc(e.msg) + '</div>').join('') + '</div>';
+function glow(text, bad) { const c = $('storycard'); if (c.open) return; c.classList.add('alert'); c.classList.toggle('err', !!bad); c.querySelector('summary').dataset.news = '⚠ ' + text + ' · click to see who did what'; }
+let newest = null;
+K.onChange(() => queueMicrotask(() => {
+  const e = K.state.events[0]; if (!e || e === newest) return;
+  const first = newest === null; newest = e;
+  const trouble = K.state.events.slice(0, 5).find(x => x.type === 'err' || x.type === 'warn');
+  if (!first && trouble === e) glow(who(e.msg) + ': ' + e.msg, e.type === 'err');
+  if ($('storycard').open) draw();
+}));
 function draw() {
   const el = $('story');
-  if (!cur) { el.innerHTML = '<p class="muted">Do anything (add a pod, apply a policy, send a request, power off a node) and each component’s part shows up here, one step at a time.</p>'; outline(); return; }
+  if (!cur) { el.innerHTML = feed() + '<p class="muted">Do anything (add a pod, apply a policy, send a request, power off a node) and each component’s part shows up here, one step at a time.</p>'; outline(); return; }
   const cols = Object.keys(ACTORS).filter(a => cur.steps.some(s => s.from === a || s.to === a)), n = cols.length;
   const rows = cur.steps.map((s, i) => {
     const a = cols.indexOf(s.from), b = cols.indexOf(s.to), lo = Math.min(a, b), span = Math.abs(a - b) + 1;
@@ -106,7 +119,7 @@ function draw() {
     return '<li class="step' + (i === pos ? ' now' : i > pos ? ' later' : '') + (s.bad ? ' fail' : '') + '" data-step="' + i + '"><div class="cols" style="--n:' + n + '">' + arrow + '</div><p><b>' + (i + 1) + '. ' + ACTORS[s.from] + (s.from === s.to ? '' : ' → ' + ACTORS[s.to]) + '</b> ' + esc(s.text) + '</p></li>';
   }).join('');
   const b = (act, label) => '<button class="btn sm" data-story="' + act + '">' + label + '</button>';
-  el.innerHTML = '<div class="row">' + b('prev', '◀ Back') + b('play', playing ? '⏸ Hold' : pos >= cur.steps.length - 1 ? '↺ Replay' : '▶ Play') + b('next', 'Next ▶') + '<span class="muted">step ' + (pos + 1) + ' of ' + cur.steps.length + '</span>' +
+  el.innerHTML = feed() + '<div class="row">' + b('prev', '◀ Back') + b('play', playing ? '⏸ Hold' : pos >= cur.steps.length - 1 ? '↺ Replay' : '▶ Play') + b('next', 'Next ▶') + '<span class="muted">step ' + (pos + 1) + ' of ' + cur.steps.length + '</span>' +
     (stories.length > 1 ? '<select id="storyPick" aria-label="Recent actions">' + stories.map((x, i) => '<option value="' + i + '"' + (x === cur ? ' selected' : '') + '>' + esc(x.title) + '</option>').join('') + '</select>' : '<b>' + esc(cur.title) + '</b>') + '</div>' +
     '<div class="seq" style="min-width:' + n * 66 + 'px"><div class="cols heads" style="--n:' + n + '">' + cols.map(c => '<span>' + ACTORS[c] + '</span>').join('') + '</div><ol>' + rows + '</ol></div>';
   const list = el.querySelector('ol'), now = list.querySelector('.now');
@@ -124,6 +137,7 @@ function tell(title, steps) {
   const story = { title, steps }, batch = stories[0] && Date.now() - stories[0].at < 100;
   story.at = Date.now(); stories.unshift(story); stories.length = Math.min(stories.length, 8);
   if (!batch) show(story); else draw(); // one click can make two objects: play the first, list both
+  glow(title, steps.some(x => x.bad));
 }
 
 /* only narrate what the person just did, not timers, live traffic or background checks */
@@ -158,7 +172,7 @@ $('storycard').addEventListener('click', e => {
   pos = Math.max(0, Math.min(cur.steps.length - 1, pos + (act.dataset.story === 'next' ? 1 : -1))); play(false);
 });
 $('storycard').addEventListener('change', e => { if (e.target.id === 'storyPick') show(stories[+e.target.value]); });
-$('storycard').addEventListener('toggle', () => { if (cur) draw(); });
+$('storycard').addEventListener('toggle', () => { if ($('storycard').open) $('storycard').classList.remove('alert', 'err'); draw(); });
 $('reset').addEventListener('click', () => { stories.length = 0; cur = null; play(false); });
 
 /* ---------- traffic map: one lane per route ---------- */
