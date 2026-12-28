@@ -93,7 +93,7 @@ K.apply = function (kind, obj) {
     K.act('api', 'stored pod ' + p.name);
   } else if (kind === 'PersistentVolumeClaim') c[key] = Object.assign({ kind, sc: 'standard', size: '1Gi', phase: 'Pending', node: null, created: S.t, finalizers: ['kubernetes.io/pvc-protection'] }, c[key], obj);
   else if (kind === 'Namespace') c[key] = Object.assign({ name: obj.name, labels: { 'kubernetes.io/metadata.name': obj.name }, psa: 'privileged', quota: 0 }, c[key], obj);
-  else if (kind === 'Node') c[key] = Object.assign({ name: obj.name, down: false, status: 'Ready', cordoned: false, kubeProxy: true, netOK: true, cpu: 2000, downAt: 0 }, c[key], obj);
+  else if (kind === 'Node') c[key] = Object.assign({ name: obj.name, down: false, status: 'Ready', cordoned: false, kubeProxy: true, kubelet: true, netOK: true, cpu: 2000, downAt: 0 }, c[key], obj);
   else if (kind === 'Deployment') {
     const old = c[key], d = c[key] = Object.assign({ replicas: 2, labels: { app: obj.name }, sa: 'default', behaviour: 'healthy', privileged: false, cpu: 250, hpa: null, pdb: 0, load: 0, rev: 1 }, old, obj);
     /* a changed pod template starts a rolling update; scaling, HPA and PDB do not */
@@ -159,6 +159,9 @@ K.forceDelete = function (id) {
   reap(); K.changed(); return r;
 };
 
+K.liveRules = () => Object.fromEntries(Object.entries(S.services).map(([k, s]) => [k, s.endpoints.filter(i => S.pods[i]).map(i => ({ id: i, ip: S.pods[i].ip }))]));
+/* what a node's packet rules currently say */
+K.rulesOf = n => n.kubeProxy || !n.stale ? K.liveRules() : n.stale;
 K.scale = (key, n) => { const d = S.deployments[key]; if (!d) return { ok: false, error: 'not found' }; return K.apply('Deployment', { ns: d.ns, name: d.name, replicas: Math.max(0, Math.min(12, n)) }); };
 K.drain = name => {
   const n = S.nodes[name]; if (!n) return;
@@ -171,7 +174,12 @@ K.fail = {
   node(n) { const x = S.nodes[n]; x.down = !x.down; x.downAt = S.t; K.log(x.down ? 'Node ' + n + ' lost power' : 'Node ' + n + ' is back', x.down ? 'err' : 'ok'); K.changed(); },
   cp(c) { S.cp[c] = !S.cp[c]; K.log(c + (S.cp[c] ? ' recovered' : ' went down'), S.cp[c] ? 'ok' : 'err'); K.changed(); },
   pod(id, behaviour) { const p = S.pods[id]; if (!p || p.phase === 'Terminating') return; p.behaviour = behaviour; p.since = S.t; if (behaviour === 'healthy') { p.phase = p.node ? 'ContainerCreating' : 'Pending'; p.ready = false; p.reason = ''; } else if (behaviour === 'unready') p.ready = false; K.log('pod ' + p.name + ': injected ' + behaviour, behaviour === 'healthy' ? 'ok' : 'err'); K.changed(); },
-  nodeFlag(n, f) { const x = S.nodes[n]; x[f] = !x[f]; K.log('node ' + n + ': ' + f + (x[f] ? ' restored' : ' broken'), x[f] ? 'ok' : 'err'); K.changed(); },
+  nodeFlag(n, f) {
+    const x = S.nodes[n]; x[f] = x[f] === false;
+    if (f === 'kubelet' && !x[f]) x.downAt = S.t;
+    /* a stopped kube-proxy leaves its last rules in the kernel: traffic keeps using them until it syncs again */
+    if (f === 'kubeProxy') { if (x[f]) delete x.stale; else x.stale = K.liveRules(); }
+    K.log('node ' + n + ': ' + f + (x[f] ? ' restored' : ' broken'), x[f] ? 'ok' : 'err'); K.changed(); },
   chaos() {
     const ps = podList().filter(p => p.phase === 'Running'), ns = Object.keys(S.nodes), pick = a => a[Math.floor(Math.random() * a.length)], r = Math.random();
     if (r < .35 && ps.length) { const p = pick(ps); K.log('chaos monkey killed ' + p.name, 'err'); terminate(p, 'chaos monkey'); K.changed(); }
@@ -183,7 +191,7 @@ K.fail = {
   healAll() {
     S.etcd = { members: [true, true, true], corrupt: {}, dbCorrupt: false, nospace: false };
     Object.keys(S.cp).forEach(k => S.cp[k] = true);
-    Object.values(S.nodes).forEach(n => Object.assign(n, { down: false, cordoned: false, draining: false, kubeProxy: true, netOK: true }));
+    Object.values(S.nodes).forEach(n => Object.assign(n, { down: false, cordoned: false, draining: false, kubeProxy: true, kubelet: true, netOK: true, stale: undefined }));
     Object.values(S.deployments).forEach(d => { d.behaviour = 'healthy'; d.load = 0; });
     podList().forEach(p => { if (p.behaviour !== 'healthy') { p.behaviour = 'healthy'; p.reason = ''; if (p.phase !== 'Terminating') { p.phase = p.node ? 'ContainerCreating' : 'Pending'; p.ready = false; p.since = S.t; } } });
     K.log('All faults healed', 'ok'); K.changed();
@@ -195,12 +203,12 @@ K.tick = function () {
   S.t += 0.5;
   const before = snapshot(), cp = S.cp, store = cp.apiserver && cp.etcd && !S.etcd.nospace && !S.etcd.dbCorrupt;
   Object.values(S.nodes).forEach(n => {
-    if (n.down && S.t - n.downAt >= 5 && n.status === 'Ready' && store && cp.controller) { n.status = 'NotReady'; K.log('Node ' + n.name + ' NotReady (missed heartbeats)', 'warn'); }
-    if (!n.down && n.status === 'NotReady' && store) { n.status = 'Ready'; K.log('Node ' + n.name + ' Ready', 'ok'); }
+    if ((n.down || n.kubelet === false) && S.t - n.downAt >= 5 && n.status === 'Ready' && store && cp.controller) { n.status = 'NotReady'; K.log('Node ' + n.name + ' NotReady (missed heartbeats)', 'warn'); }
+    if (!n.down && n.kubelet !== false && n.status === 'NotReady' && store) { n.status = 'Ready'; K.log('Node ' + n.name + ' Ready', 'ok'); }
   });
   podList().forEach(p => {
     const n = p.node && S.nodes[p.node];
-    if (n && n.down) {
+    if (n && (n.down || n.kubelet === false)) {
       p.ready = n.status === 'Ready' ? p.ready : false;
       /* a dead kubelet cannot confirm a deletion, so the pod stays Terminating until the node returns or you force it */
       if (n.status === 'NotReady' && S.t - n.downAt >= 12 && store && cp.controller && p.phase !== 'Terminating') { terminate(p, 'evicted from unreachable node'); K.act('controller', 'evicted ' + p.name); K.log('Evicting ' + p.name + ' from unreachable node', 'warn'); }

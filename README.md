@@ -40,7 +40,8 @@ history
 
 - **Services, Roles, RoleBindings, ServiceAccounts** are records in etcd.
 - **API server** checks RBAC on each request.
-- **kube-proxy** runs on every node and turns Services into packet forwarding rules.
+- **kube-proxy** runs on every node and turns Services into packet forwarding rules. Stop it and the node keeps its old rules.
+- **kubelet** runs on every node and starts and watches its pods.
 - **CoreDNS**, behind the `kube-dns` Service, resolves Service names.
 
 ## Your changes are saved

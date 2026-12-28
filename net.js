@@ -88,15 +88,23 @@ K.trace = function (src, dst, port, opts) {
     const node = S.nodes[pod.node], at = 'pod:' + pod.id, sum = 'Could not resolve host: ' + host;
     const egress = K.evalPolicy(pod, COREDNS, 53, 'Egress');
     if (!egress.allowed) fail(at, 'DNS lookup blocked', egress.reason + ' Name lookups need egress to kube-system on port 53.', sum, 'policy');
-    if (!node.kubeProxy) fail('node:' + node.name, 'DNS lookup', 'The DNS server is itself a ClusterIP (10.96.0.10), and ' + proxyName() + ' is broken on ' + node.name + ', so the query goes nowhere.', sum);
     if (!node.netOK) fail('node:' + node.name, 'DNS lookup', 'Pod networking (CNI) is broken on ' + node.name + ', so the query cannot reach CoreDNS.', sum);
     if (!S.cp.coredns) fail('coredns', 'DNS lookup', 'CoreDNS is down. The destination may be healthy, but its name cannot be resolved.', sum);
     if (!answer) fail('coredns', 'DNS lookup', host + ' does not exist (NXDOMAIN).', sum);
     pass('coredns', 'DNS lookup', host + ' → ' + answer + (egress.ignored ? '. ' + egress.reason : ''));
   }
   /* Service → one pod. Real iptables mode picks at random; round robin is easier to follow. */
-  function chooseEndpoint(key, svc, how, emptySummary) {
+  function chooseEndpoint(key, svc, how, emptySummary, node) {
     const at = 'svc:' + key;
+    if (node && !node.kubeProxy && node.stale) {
+      const old = node.stale[key];
+      if (!old || !old.length) fail(at, 'Service ' + svc.name, proxyName() + ' is stopped on ' + node.name + ' and its old rules have no backend for this Service.', 'Timed out: no rule on this node');
+      const e = choose(key, old), p = S.pods[e.id];
+      if (!p || p.ip !== e.ip) fail(at, 'Stale rule on ' + node.name, proxyName() + ' is stopped, so ' + node.name + ' still sends to ' + e.ip + ', a pod that no longer exists.', 'Timed out: stale kube-proxy rule');
+      endpoint = e.id;
+      pass(at, 'Service ' + svc.name, 'Old rules on ' + node.name + ' send to ' + p.name + ' (' + p.ip + ').');
+      return p;
+    }
     if (!svc.endpoints.length) fail(at, 'Service ' + svc.name, 'No endpoints: the selector matches no ready pod.', emptySummary);
     endpoint = choose(key, svc.endpoints);
     const pod = S.pods[endpoint];
@@ -131,7 +139,7 @@ K.trace = function (src, dst, port, opts) {
     const svc = S.services[dst.key], [ns, name] = dst.key.split('/'), node = S.nodes[from.node];
     lookup(from, name + '.' + ns + '.svc.cluster.local', svc && svc.clusterIP);
     checkServicePort(dst.key, svc);
-    const pod = chooseEndpoint(dst.key, svc, proxyName() + ' on ' + node.name + ' rewrites ' + svc.clusterIP + ':' + port + ' to', 'Connection refused: Service has no endpoints');
+    const pod = chooseEndpoint(dst.key, svc, proxyName() + ' on ' + node.name + ' rewrites ' + svc.clusterIP + ':' + port + ' to', 'Connection refused: Service has no endpoints', node);
     deliver(from, node, pod, targetPort(svc));
   }
   function internetToService() {
@@ -144,8 +152,7 @@ K.trace = function (src, dst, port, opts) {
     if (!usable.length) fail(at, lb ? 'Load balancer' : 'NodePort', 'No healthy node can accept the connection.', 'Timed out: no healthy node');
     const node = choose('node:' + dst.key, usable);
     pass('node:' + node.name, lb ? 'Load balancer' : 'NodePort', (lb ? 'The cloud load balancer picks healthy node ' : 'The client connects to ') + node.name + ', node port ' + svc.nodePort + '.');
-    if (!node.kubeProxy) fail('node:' + node.name, 'NodePort', proxyName() + ' is broken on ' + node.name + '. A load balancer health check would skip this node.', 'Timed out: node port not served');
-    const pod = chooseEndpoint(dst.key, svc, proxyName() + ' on ' + node.name + ' forwards to', 'Connection refused: Service has no endpoints');
+    const pod = chooseEndpoint(dst.key, svc, proxyName() + ' on ' + node.name + ' forwards to', 'Connection refused: Service has no endpoints', node);
     deliver(null, node, pod, targetPort(svc));
   }
   function toIngress(from) {
