@@ -109,7 +109,7 @@ function animateApi() {
 }
 
 /* ---------- cluster view ---------- */
-const CP = [['apiserver', 'api', 'API server'], ['etcd', 'etcd', 'etcd'], ['scheduler', 'sched', 'Scheduler'], ['controller', 'cm', 'Controllers'], ['coredns', 'coredns', 'CoreDNS']];
+const CP = [['apiserver', 'api', 'API server'], ['etcd', 'etcd', 'etcd'], ['scheduler', 'sched', 'Scheduler'], ['controller', 'cm', 'Controllers'], ['coredns', 'coredns', 'kube-dns<br><span class="muted">CoreDNS pods</span>']];
 const chip = (anchor, inner, pick, cls) => '<div class="chip ' + (cls || '') + (sel && sel === pick ? ' sel' : '') + '" data-anchor="' + esc(anchor) + '" data-pick="' + esc(pick || '') + '" tabindex="0">' + inner + '</div>';
 function podHtml(p) {
   const now = performance.now(); if (!seen.has(p.id)) seen.set(p.id, now);
@@ -126,9 +126,13 @@ function drawCluster() {
   const pods = Object.values(S.pods), pending = pods.filter(p => !p.node);
   morph($('nodes'), Object.values(S.nodes).map(n => {
     const used = K.usedCpu(n.name), flags = [n.status !== 'Ready' ? 'NotReady' : '', n.down ? 'powered off' : '', n.cordoned ? 'cordoned' : '', !n.kubeProxy ? 'kube-proxy ✕' : '', !n.netOK ? 'CNI ✕' : ''].filter(Boolean);
-    return '<div class="node' + (n.down || n.status !== 'Ready' ? ' down' : n.cordoned ? ' cord' : '') + '" data-anchor="node:' + esc(n.name) + '"><div class="chip' + (sel === 'Node|' + n.name ? ' sel' : '') + '" data-pick="Node|' + esc(n.name) + '" tabindex="0"><b>🖥 ' + esc(n.name) + '</b> <span class="' + (flags.length ? 'bad' : 'ok') + '">' + esc(flags.join(', ') || 'Ready') + '</span></div><div class="muted">cpu ' + used + 'm / ' + n.cpu + 'm</div><div class="bar"><i style="width:' + Math.min(100, used / n.cpu * 100) + '%"></i></div>' + pods.filter(p => p.node === n.name).map(podHtml).join('') + '</div>';
+    return '<div class="node' + (n.down || n.status !== 'Ready' ? ' down' : n.cordoned ? ' cord' : '') + '" data-anchor="node:' + esc(n.name) + '"><div class="chip' + (sel === 'Node|' + n.name ? ' sel' : '') + '" data-pick="Node|' + esc(n.name) + '" tabindex="0"><b>🖥 ' + esc(n.name) + '</b> <span class="' + (flags.length ? 'bad' : 'ok') + '">' + esc(flags.join(', ') || 'Ready') + '</span></div><div class="muted">cpu ' + used + 'm / ' + n.cpu + 'm</div><div class="bar"><i style="width:' + Math.min(100, used / n.cpu * 100) + '%"></i></div>' + '<div class="chip agent' + (sel === 'proxy|' + n.name ? ' sel' : '') + (n.kubeProxy && !n.down ? '' : ' down') + '" data-pick="proxy|' + esc(n.name) + '" tabindex="0">🔧 kube-proxy <span class="' + (n.kubeProxy && !n.down ? 'ok">● ' + Object.keys(S.services).length + ' Service rules' : 'bad">✕ not updating') + '</span></div>' + pods.filter(p => p.node === n.name).map(podHtml).join('') + '</div>';
   }).join('') + (pending.length ? '<div class="node"><b class="warn">⏳ Unscheduled</b>' + pending.map(podHtml).join('') + '</div>' : ''));
   morph($('svcs'), Object.entries(S.services).map(([k, s]) => chip('svc:' + k, '🔀 <b>' + esc(k) + '</b><br><span class="muted">' + s.type + ' :' + s.port + '</span><br><span class="' + (s.endpoints.length ? 'ok' : 'bad') + '">' + s.endpoints.length + ' endpoints</span>', 'Service|' + k)).join(''));
+  const rb = (o, kind, id, icon, detail) => chip('rbac:' + id, icon + ' <b>' + esc(o.name) + '</b><br><span class="muted">' + esc(kind + (o.ns ? ' · ' + o.ns : ' · cluster-wide')) + (detail ? '<br>' + esc(detail) : '') + '</span>', kind + '|' + id);
+  morph($('rbacview'), Object.entries(S.sas).map(([k, o]) => rb(o, 'ServiceAccount', k, '🪪', '')).join('') +
+    Object.entries(S.roles).map(([k, o]) => rb(o, o.kind, k, '📜', (o.rules || []).length + ' rule(s)')).join('') +
+    Object.entries(S.bindings).map(([k, o]) => rb(o, o.kind, k, '🔗', (o.subjects || []).map(s => s.name).join(', ') + ' → ' + o.roleRef.name)).join(''));
   morph($('log'), S.events.slice(0, 60).map(e => '<div class="' + ({ ok: 'ok', err: 'bad', warn: 'warn' }[e.type] || '') + '"><span class="muted">' + e.t.toFixed(0) + 's</span> ' + esc(e.msg) + '</div>').join(''));
 }
 
@@ -176,22 +180,25 @@ let lastOwner = '';
 const inspect = { id: 'inspect', title: 'Inspect', render(el) {
   /* the inspected pod was replaced or scaled away: keep showing its Deployment */
   if (sel && sel.startsWith('pod|') && !S.pods[sel.slice(4)] && S.deployments[lastOwner]) sel = 'Deployment|' + lastOwner;
-  const [kind, key] = (sel || '').split('|'), o = sel && (kind === 'pod' ? S.pods[key] : kind === 'cp' ? { name: key } : S[K.COLL[kind]][key]);
+  const [kind, key] = (sel || '').split('|'), o = sel && (kind === 'pod' ? S.pods[key] : kind === 'proxy' ? S.nodes[key] : kind === 'cp' ? { name: key } : S[K.COLL[kind]][key]);
   if (!o) { el.innerHTML = '<div class="card muted">Click a pod, node, service or ingress in the cluster.</div>'; return; }
-  let h = '<h3>' + esc(kind === 'cp' ? 'Control plane: ' + key : kind + ' ' + o.name) + '</h3>';
+  let h = '<h3>' + esc(kind === 'proxy' ? 'kube-proxy on ' + key : kind === 'cp' ? 'Control plane: ' + key : kind + ' ' + o.name) + '</h3>';
   if (kind === 'pod' || kind === 'Deployment') {
     const owner = kind === 'pod' ? o.owner : key, d = owner && S.deployments[owner];
     lastOwner = owner || '';
     if (kind === 'pod') h += '<p>' + esc(o.phase) + (o.ready ? ' · ready' : ' · not ready') + ' · IP ' + (o.ip || 'none') + ' · node ' + esc(o.node || 'none') + (o.reason ? ' · <span class="warn">' + esc(o.reason) + '</span>' : '') + '<br>labels ' + esc(labelStr(o.labels) || 'none') + '</p><div class="row">' + btn('del', 'delete pod', 'danger', 'Pod|' + o.id) + btn('force', 'force delete', 'danger', o.id) + ((o.finalizers || []).length ? btn('unfin', 'remove finalizers', '', o.id) : btn('addfin', 'add finalizer', '', o.id)) + ['crash', 'oom', 'unready', 'healthy'].map(b => btn('podfault', b === 'healthy' ? 'fix' : b, '', b)).join('') + '</div>';
     if (d) h += '<h3 style="margin-top:12px">Deployment ' + esc(d.name) + ' · ' + d.replicas + ' replicas · ' + K.podsOf(owner).filter(p => p.ready).length + ' ready</h3><div class="row">' + btn('scale', '− scale', '', owner + '|-1') + btn('scale', '+ scale', '', owner + '|1') + btn('hpa', d.hpa ? 'HPA on ✓' : 'enable HPA', d.hpa ? 'on' : '', owner) + btn('load', d.load ? 'stop load' : 'traffic spike', '', owner) + btn('pdb', d.pdb ? 'PDB minAvailable=' + d.pdb : 'add PDB', d.pdb ? 'on' : '', owner) + btn('del', 'delete deployment', 'danger', 'Deployment|' + owner) + '</div>' + (d.hpa ? '<p class="muted">CPU ' + (d.util || 0) + '% · target 60% · ' + d.hpa.min + '–' + d.hpa.max + ' replicas</p>' : '') + (d.err ? '<p class="bad">' + esc(d.err) + '</p>' : '') + '<pre class="yaml">' + esc(yaml('Deployment', d)) + '</pre>';
-  } else if (kind === 'Node') h += '<div class="row">' + btn('nodepower', o.down ? 'power on' : 'power off', 'danger', o.name) + btn('cordon', o.cordoned ? 'uncordon' : 'cordon', '', o.name) + btn('drain', 'drain', '', o.name) + btn('kproxy', o.kubeProxy ? 'break kube-proxy' : 'fix kube-proxy', '', o.name) + btn('cni', o.netOK ? 'break CNI' : 'fix CNI', '', o.name) + btn('del', 'delete node', 'danger', 'Node|' + o.name) + '</div>';
-  else if (kind === 'cp') h += '<p>' + CPHELP[key] + '</p>' + btn('cp', S.cp[key] ? 'take it down' : 'bring it back', 'danger', key);
+  } else if (kind === 'proxy') h += '<p>A program on this node. It watches Services and their endpoints through the API server and writes packet rules, so a Service IP reaches a pod.</p>' + (o.kubeProxy && !o.down ? '' : '<p class="bad">Not running: the rules on this node are stale or missing.</p>') +
+    '<table class="t"><tr><th>Service IP:port</th><th>forwards to</th></tr>' + Object.values(S.services).map(s => '<tr><td class="mono">' + esc(s.clusterIP + ':' + s.port) + '<br><span class="muted">' + esc(s.ns + '/' + s.name) + '</span></td><td class="mono">' + (s.endpoints.map(i => esc((S.pods[i] || {}).ip || '?')).join('<br>') || '<span class="bad">no endpoints</span>') + '</td></tr>').join('') + '</table><div class="row">' + btn('kproxy', o.kubeProxy ? 'break kube-proxy' : 'fix kube-proxy', 'danger', o.name) + '</div>';
+  else if (kind === 'Node') h += '<div class="row">' + btn('nodepower', o.down ? 'power on' : 'power off', 'danger', o.name) + btn('cordon', o.cordoned ? 'uncordon' : 'cordon', '', o.name) + btn('drain', 'drain', '', o.name) + btn('kproxy', o.kubeProxy ? 'break kube-proxy' : 'fix kube-proxy', '', o.name) + btn('cni', o.netOK ? 'break CNI' : 'fix CNI', '', o.name) + btn('del', 'delete node', 'danger', 'Node|' + o.name) + '</div>';
+  else if (kind === 'cp') h += '<p>' + CPHELP[key] + '</p>' + (key === 'coredns' ? '<table class="t"><tr><th>name</th><th>resolves to</th></tr>' + Object.values(S.services).map(s => '<tr><td class="mono">' + esc(s.name + '.' + s.ns + '.svc.cluster.local') + '</td><td class="mono">' + esc(s.clusterIP) + '</td></tr>').join('') + '</table>' : '') + btn('cp', S.cp[key] ? 'take it down' : 'bring it back', 'danger', key);
   else {
     if (kind === 'Service') h += '<p>Endpoints: ' + (o.endpoints.map(i => esc((S.pods[i] || {}).name || i)).join(', ') || '<span class="bad">none. Selector matches no ready pod.</span>') + '</p>';
     h += btn('del', 'delete', 'danger', kind + '|' + key);
   }
-  if (kind !== 'cp' && kind !== 'Node' && kind !== 'Deployment') h += '<pre class="yaml">' + esc(yaml(kind === 'pod' ? 'Pod' : kind, o)) + '</pre>';
-  if (kind !== 'cp') h += '<p>' + btn('record', 'view its etcd record', '', K.etcdKey(o.kind || (kind === 'pod' ? 'Pod' : kind), o)) + '</p>';
+  if (/Role|ServiceAccount/.test(kind)) h += '<pre class="yaml">' + esc(JSON.stringify(o, null, 2)) + '</pre>';
+  else if (!['cp', 'proxy', 'Node', 'Deployment'].includes(kind)) h += '<pre class="yaml">' + esc(yaml(kind === 'pod' ? 'Pod' : kind, o)) + '</pre>';
+  if (kind !== 'cp' && kind !== 'proxy') h += '<p>' + btn('record', 'view its etcd record', '', K.etcdKey(o.kind || (kind === 'pod' ? 'Pod' : kind), o)) + '</p>';
   el.innerHTML = '<div class="card">' + h + '</div>';
 } };
 const CPHELP = {
@@ -199,7 +206,7 @@ const CPHELP = {
   etcd: 'Stores all cluster state. Down: nothing can be written, so no new pods and no self-healing. Existing pods keep serving.',
   scheduler: 'Picks a node for each new pod. Down: new pods stay Pending.',
   controller: 'Reconciles desired and actual state: replaces pods, updates endpoints, marks dead nodes. Down: nothing self-heals.',
-  coredns: 'Resolves service names. Down: requests by name fail, even though the pods are healthy.'
+  coredns: 'The cluster DNS. kube-dns is the Service name; the pods behind it run CoreDNS. It resolves Service names. Down: requests by name fail, even though the pods are healthy.'
 };
 /* scenarios only ever break things (pressing twice must not repair) and return an error text if they cannot run */
 const stop = c => { if (S.cp[c]) K.fail.cp(c); };
@@ -333,7 +340,7 @@ let queued = false;
 K.onChange(() => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; UI.refresh(); animateApi(); }); } });
 function run() { clearInterval(timer); if (!paused) timer = setInterval(() => { K.tick(); $('clock').textContent = 't=' + Math.floor(K.state.t) + 's'; }, +$('speed').value); }
 
-['edge', 'control', 'nodes', 'svcs'].forEach(id => {
+['edge', 'control', 'nodes', 'svcs', 'rbacview'].forEach(id => {
   const pick = e => { const t = e.target.closest('[data-pick]'); if (t && t.dataset.pick) { sel = t.dataset.pick; tab = sel === 'cp|etcd' ? 'etcd' : 'inspect'; drawCluster(); drawPanel(true); if (narrow()) $('tabs').scrollIntoView({ behavior: reduce ? 'auto' : 'smooth' }); } };
   $(id).addEventListener('click', pick);
   $(id).addEventListener('keydown', e => { if (e.key === 'Enter') pick(e); });
